@@ -16,6 +16,8 @@ import { D2 } from "@d2lang/d2";
 import { D2_EXAMPLES, D2_THEMES } from "./d2Examples";
 
 import { D2CodeMirrorEditor } from "./D2CodeMirrorEditor";
+import PptxGenJS from "pptxgenjs";
+import { exportEditableD2ToPptx } from "./d2SvgToPptx";
 
 
 type LayoutEngine = "dagre" | "elk" | "tala";
@@ -314,6 +316,133 @@ const renderedSvg = createMemo(async () => {
     img.src = dataUrl;
   };
 
+
+  // SVG文字列を高解像度PNGのDataURLと寸法に変換する共通ヘルパー
+  const renderSvgToPngDataUrl = (
+    svgText: string,
+    scale = 2
+  ): Promise<{ dataUrl: string; width: number; height: number } | null> => {
+    return new Promise((resolve) => {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(svgText, "image/svg+xml");
+      const svgEl = doc.querySelector("svg");
+      if (!svgEl) {
+        resolve(null);
+        return;
+      }
+
+      const viewBox = svgEl.getAttribute("viewBox")?.split(/\s+/).map(Number);
+      const width = viewBox?.[2] || Number(svgEl.getAttribute("width")) || 800;
+      const height = viewBox?.[3] || Number(svgEl.getAttribute("height")) || 600;
+
+      svgEl.setAttribute("width", String(width * scale));
+      svgEl.setAttribute("height", String(height * scale));
+
+      const serialized = new XMLSerializer().serializeToString(svgEl);
+      const encoded = encodeURIComponent(serialized);
+      const dataUrl = `data:image/svg+xml;charset=utf-8,${encoded}`;
+
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = width * scale;
+        canvas.height = height * scale;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+        resolve({
+          dataUrl: canvas.toDataURL("image/png"),
+          width,
+          height,
+        });
+      };
+      img.onerror = () => resolve(null);
+      img.src = dataUrl;
+    });
+  };
+
+  // 4. .pptx (PowerPoint) スライドの保存
+  const exportPptx = async () => {
+    let svgText = "";
+    try {
+      svgText = renderedSvg();
+    } catch {
+      return;
+    }
+    if (!svgText) return;
+
+    const rendered = await renderSvgToPngDataUrl(svgText, 2);
+    if (!rendered) return;
+
+    const pptx = new PptxGenJS();
+    pptx.layout = "LAYOUT_WIDE"; // 16:9 (13.333 x 7.5 inches)
+
+    const slide = pptx.addSlide();
+
+    // スライド左上にファイル名（またはサンプルタイトル）を見出しとして配置
+    const currentTitle =
+      selectedId() === "imported" && importedFileName()
+        ? importedFileName()!
+        : D2_EXAMPLES.find((ex) => ex.id === selectedId())?.title ?? getBaseFilename();
+
+    slide.addText(currentTitle, {
+      x: 0.5,
+      y: 0.3,
+      w: 12.33,
+      h: 0.5,
+      fontSize: 18,
+      bold: true,
+      color: "1E293B",
+    });
+
+    // 図表を配置できる最大エリア（インチ）
+    const maxW = 12.33;
+    const maxH = 6.1;
+    const aspect = rendered.width / rendered.height;
+
+    let imgW = maxW;
+    let imgH = imgW / aspect;
+    if (imgH > maxH) {
+      imgH = maxH;
+      imgW = imgH * aspect;
+    }
+
+    // エリア内の中央座標を計算
+    const posX = 0.5 + (maxW - imgW) / 2;
+    const posY = 1.0 + (maxH - imgH) / 2;
+
+    slide.addImage({
+      data: rendered.dataUrl,
+      x: posX,
+      y: posY,
+      w: imgW,
+      h: imgH,
+    });
+
+    await pptx.writeFile({ fileName: `${getBaseFilename()}.pptx` });
+  };
+
+
+// ハンドラ関数
+const handleExportEditablePptx = async () => {
+  try {
+    const svg = renderedSvg();
+    if (!svg) return;
+    const title =
+      selectedId() === "imported" && importedFileName()
+        ? importedFileName()!
+        : D2_EXAMPLES.find((ex) => ex.id === selectedId())?.title ?? getBaseFilename();
+
+    await exportEditableD2ToPptx(svg, title, `${getBaseFilename()}_editable.pptx`);
+  } catch {
+    // 描画中やエラー時は無視
+  }
+};
+
+
   return (
     <div
       style={{
@@ -510,6 +639,13 @@ const renderedSvg = createMemo(async () => {
               style={btnPrimaryStyle}
             >
               PNG 出力
+            </button>
+            <button
+              type="button"
+              onClick={handleExportEditablePptx }
+              style={btnPrimaryStyle}
+            >
+              PPT 出力
             </button>
           </div>
         </div>
