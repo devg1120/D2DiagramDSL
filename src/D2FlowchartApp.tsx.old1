@@ -1,0 +1,431 @@
+import {
+  createSignal,
+  createMemo,
+  onCleanup,
+  Loading,
+  Errored,
+  For,
+  Show,
+} from "solid-js";
+import { D2 } from "@d2lang/d2";
+import { D2_EXAMPLES, D2_THEMES } from "./d2Examples";
+
+type LayoutEngine = "dagre" | "elk" | "tala";
+
+export default function D2FlowchartApp() {
+  const [selectedId, setSelectedId] = createSignal(D2_EXAMPLES[0].id);
+  const [code, setCode] = createSignal(D2_EXAMPLES[0].code);
+
+  // 描画オプション（レイアウト・テーマ・手書き風）
+  const [layout, setLayout] = createSignal<LayoutEngine>("dagre");
+  const [themeID, setThemeID] = createSignal<number>(0);
+  const [sketchMode, setSketchMode] = createSignal(false);
+
+  // ファイルインポート・ドラッグ＆ドロップ用の状態
+  const [importedFileName, setImportedFileName] = createSignal<string | null>(null);
+  const [importedContent, setImportedContent] = createSignal<string | null>(null);
+  const [isDragging, setIsDragging] = createSignal(false);
+
+  // 最新コンパイル済みSVG文字列の保持（エクスポート用）
+  const [latestSvg, setLatestSvg] = createSignal<string>("");
+
+  let fileInputRef: HTMLInputElement | undefined;
+
+  // D2インスタンス（WebWorker）の初期化とクリーンアップ
+  const d2 = new D2();
+  onCleanup(() => {
+    d2.dispose();
+  });
+
+  // セレクトボックス変更時のハンドラ
+  const handleSelectExample = (id: string) => {
+    setSelectedId(id);
+    if (id === "imported" && importedContent() !== null) {
+      setCode(importedContent()!);
+      return;
+    }
+    const found = D2_EXAMPLES.find((ex) => ex.id === id);
+    if (found) {
+      setCode(found.code);
+    }
+  };
+
+  const handleReset = () => {
+    handleSelectExample(selectedId());
+  };
+
+  // ファイル読み込み共通処理
+  const loadD2File = async (file: File) => {
+    const text = await file.text();
+    setImportedFileName(file.name);
+    setImportedContent(text);
+    setSelectedId("imported");
+    setCode(text);
+  };
+
+  const handleFileInputChange = (e: Event) => {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (file) loadD2File(file);
+    input.value = "";
+  };
+
+  const handleDragOver = (e: DragEvent) => {
+    e.preventDefault();
+    setIsDragging(true);
+  };
+
+  const handleDragLeave = (e: DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+  };
+
+  const handleDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (file) loadD2File(file);
+  };
+
+  // code / layout / themeID / sketchMode の変化を追跡して自動コンパイル
+  const renderedSvg = createMemo(async () => {
+    const source = code();
+    const currentLayout = layout();
+    const currentTheme = themeID();
+    const sketch = sketchMode();
+
+    const svg = await d2.renderSVG(source, {
+      layout: currentLayout,
+      themeID: currentTheme,
+      sketch,
+    });
+    setLatestSvg(svg);
+    return svg;
+  });
+
+  // ダウンロード用ベースファイル名の取得
+  const getBaseFilename = () => {
+    if (selectedId() === "imported" && importedFileName()) {
+      return importedFileName()!.replace(/\.[^/.]+$/, "");
+    }
+    return selectedId() || "diagram";
+  };
+
+  // 汎用ファイルダウンロードヘルパー
+  const triggerDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  // 1. .d2 ソースコードの保存
+  const exportD2 = () => {
+    const blob = new Blob([code()], { type: "text/plain;charset=utf-8" });
+    triggerDownload(blob, `${getBaseFilename()}.d2`);
+  };
+
+  // 2. .svg 画像の保存
+  const exportSvg = () => {
+    const svg = latestSvg();
+    if (!svg) return;
+    const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+    triggerDownload(blob, `${getBaseFilename()}.svg`);
+  };
+
+  // 3. .png 画像の保存（SVGをCanvasへ描画して高解像度ラスタライズ）
+  const exportPng = () => {
+    const svgText = latestSvg();
+    if (!svgText) return;
+
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(svgText, "image/svg+xml");
+    const svgEl = doc.querySelector("svg");
+    if (!svgEl) return;
+
+    // SVGの元の幅・高さを取得（viewBox優先）
+    const viewBox = svgEl.getAttribute("viewBox")?.split(/\s+/).map(Number);
+    const width = viewBox?.[2] || Number(svgEl.getAttribute("width")) || 800;
+    const height = viewBox?.[3] || Number(svgEl.getAttribute("height")) || 600;
+
+    // Retinaディスプレイ等でもくっきり見えるよう2倍解像度で出力
+    const scale = 2;
+    svgEl.setAttribute("width", String(width * scale));
+    svgEl.setAttribute("height", String(height * scale));
+
+    const serialized = new XMLSerializer().serializeToString(svgEl);
+    // Data URL経由でImageに読み込ませることでCanvasの汚染(Tainted)を回避
+    const encoded = encodeURIComponent(serialized);
+    const dataUrl = `data:image/svg+xml;charset=utf-8,${encoded}`;
+
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = width * scale;
+      canvas.height = height * scale;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      ctx.drawImage(img, 0, 0);
+      canvas.toBlob((blob) => {
+        if (blob) {
+          triggerDownload(blob, `${getBaseFilename()}.png`);
+        }
+      }, "image/png");
+    };
+    img.src = dataUrl;
+  };
+
+  return (
+    <div
+      style={{
+        display: "grid",
+        "grid-template-columns": "1fr 1fr",
+        gap: "16px",
+        padding: "16px",
+        "font-family": "sans-serif",
+      }}
+    >
+      {/* 左ペイン：サンプル選択・ファイル読込 ＆ D2 DSL エディタ */}
+      <div
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        style={{
+          display: "flex",
+          "flex-direction": "column",
+          gap: "8px",
+          padding: "10px",
+          "border-radius": "10px",
+          border: isDragging() ? "2px dashed #2563eb" : "2px solid transparent",
+          background: isDragging() ? "#eff6ff" : "transparent",
+          transition: "all 0.15s ease",
+        }}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".d2,.txt,text/plain"
+          onChange={handleFileInputChange}
+          style={{ display: "none" }}
+        />
+
+        {/* 上段ツールバー：サンプル選択 / .d2 読込 / リセット / .d2 保存 */}
+        <div
+          style={{
+            display: "flex",
+            gap: "6px",
+            "align-items": "center",
+            background: "#f1f5f9",
+            padding: "8px 10px",
+            "border-radius": "8px",
+            "flex-wrap": "wrap",
+          }}
+        >
+          <select
+            value={selectedId()}
+            onChange={(e) => handleSelectExample(e.currentTarget.value)}
+            style={{
+              flex: 1,
+              "min-width": "160px",
+              padding: "5px 8px",
+              "border-radius": "6px",
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              "font-size": "13px",
+            }}
+          >
+            <Show when={importedFileName()}>
+              <option value="imported">📄 {importedFileName()}</option>
+            </Show>
+            <For each={D2_EXAMPLES}>
+              {(item) => <option value={item.id}>{item.title}</option>}
+            </For>
+          </select>
+
+          <button
+            type="button"
+            onClick={() => fileInputRef?.click()}
+            style={btnPrimaryStyle}
+          >
+            .d2 開く
+          </button>
+
+          <button
+            type="button"
+            onClick={exportD2}
+            style={btnSecondaryStyle}
+          >
+            .d2 保存
+          </button>
+
+          <button
+            type="button"
+            onClick={handleReset}
+            style={btnSecondaryStyle}
+          >
+            リセット
+          </button>
+        </div>
+
+        {/* 中段：ステータス表示 */}
+        <div style={{ "font-size": "12px", color: "#475569", padding: "0 4px" }}>
+          {isDragging()
+            ? "ここに .d2 ファイルをドロップして読み込み"
+            : "D2 DSL コード（.d2 ファイルのドラッグ＆ドロップに対応）"}
+        </div>
+
+        <textarea
+          value={code()}
+          onInput={(e) => setCode(e.currentTarget.value)}
+          rows={23}
+          style={{
+            "font-family": "monospace",
+            "font-size": "13px",
+            padding: "12px",
+            "border-radius": "8px",
+            border: "1px solid #cbd5e1",
+            background: "#0f172a",
+            color: "#f8fafc",
+            "line-height": "1.5",
+          }}
+        />
+      </div>
+
+      {/* 右ペイン：レイアウト・テーマ設定 ＆ SVG プレビュー・画像出力 */}
+      <div style={{ display: "flex", "flex-direction": "column", gap: "8px", padding: "10px 0" }}>
+        {/* 描画オプション＆画像エクスポートバー */}
+        <div
+          style={{
+            display: "flex",
+            gap: "8px",
+            "align-items": "center",
+            background: "#f1f5f9",
+            padding: "8px 10px",
+            "border-radius": "8px",
+            "flex-wrap": "wrap",
+          }}
+        >
+          {/* レイアウトエンジン選択 */}
+          <label style={{ display: "flex", "align-items": "center", gap: "4px", "font-size": "12px" }}>
+            <span style={{ color: "#475569", "font-weight": "600" }}>配置:</span>
+            <select
+              value={layout()}
+              onChange={(e) => setLayout(e.currentTarget.value as LayoutEngine)}
+              style={selectCompactStyle}
+            >
+              <option value="dagre">Dagre (標準)</option>
+              <option value="elk">ELK (高機能)</option>
+              <option value="tala">TALA</option>
+            </select>
+          </label>
+
+          {/* テーマ選択 */}
+          <label style={{ display: "flex", "align-items": "center", gap: "4px", "font-size": "12px" }}>
+            <span style={{ color: "#475569", "font-weight": "600" }}>テーマ:</span>
+            <select
+              value={themeID()}
+              onChange={(e) => setThemeID(Number(e.currentTarget.value))}
+              style={selectCompactStyle}
+            >
+              <For each={D2_THEMES}>
+                {(t) => <option value={t.id}>{t.name}</option>}
+              </For>
+            </select>
+          </label>
+
+          {/* Sketchモード */}
+          <label style={{ display: "flex", "align-items": "center", gap: "4px", "font-size": "12px", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={sketchMode()}
+              onChange={(e) => setSketchMode(e.currentTarget.checked)}
+            />
+            手書き風
+          </label>
+
+          {/* 右寄せ：SVG / PNG ダウンロードボタン */}
+          <div style={{ "margin-left": "auto", display: "flex", gap: "6px" }}>
+            <button
+              type="button"
+              onClick={exportSvg}
+              disabled={!latestSvg()}
+              style={btnSecondaryStyle}
+            >
+              SVG 出力
+            </button>
+            <button
+              type="button"
+              onClick={exportPng}
+              disabled={!latestSvg()}
+              style={btnPrimaryStyle}
+            >
+              PNG 出力
+            </button>
+          </div>
+        </div>
+
+        {/* プレビュー表示エリア */}
+        <div
+          style={{
+            flex: 1,
+            border: "1px solid #cbd5e1",
+            "border-radius": "8px",
+            padding: "16px",
+            background: themeID() === 200 || themeID() >= 300 ? "#1e293b" : "#ffffff",
+            overflow: "auto",
+            transition: "background 0.2s ease",
+          }}
+        >
+          <Errored
+            fallback={(err) => (
+              <pre style={{ color: "#dc2626", "white-space": "pre-wrap" }}>
+                構文エラー: {String(err())}
+              </pre>
+            )}
+          >
+            <Loading fallback={<p style={{ color: "#64748b" }}>D2 エンジンで描画中...</p>}>
+              <div innerHTML={renderedSvg()} />
+            </Loading>
+          </Errored>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// 共通インラインスタイル定数
+const btnPrimaryStyle = {
+  padding: "5px 10px",
+  "font-size": "12px",
+  "font-weight": "600",
+  "border-radius": "6px",
+  border: "1px solid #2563eb",
+  background: "#2563eb",
+  color: "#ffffff",
+  cursor: "pointer",
+  "white-space": "nowrap",
+} as const;
+
+const btnSecondaryStyle = {
+  padding: "5px 10px",
+  "font-size": "12px",
+  "border-radius": "6px",
+  border: "1px solid #cbd5e1",
+  background: "#ffffff",
+  color: "#1e293b",
+  cursor: "pointer",
+  "white-space": "nowrap",
+} as const;
+
+const selectCompactStyle = {
+  padding: "4px 6px",
+  "border-radius": "6px",
+  border: "1px solid #cbd5e1",
+  background: "#ffffff",
+  "font-size": "12px",
+} as const;
