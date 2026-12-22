@@ -1,5 +1,6 @@
 import PptxGenJS from "pptxgenjs";
 
+
 type ParsedBox = {
   x: number;
   y: number;
@@ -15,7 +16,7 @@ type ParsedBox = {
   bold: boolean;
   isContainer: boolean;
 };
-
+/*
 type ParsedLabel = {
   x: number;
   y: number;
@@ -25,7 +26,17 @@ type ParsedLabel = {
   bold: boolean;
   hasWhiteBg: boolean;
 };
-
+*/
+type ParsedLabel = {
+  x: number;
+  y: number;
+  text: string;
+  fontSize: number;
+  color: string;
+  bold: boolean;
+  hasWhiteBg: boolean;
+  anchor: "start" | "middle" | "end"; // 追加
+};
 
 type ParsedArrow = {
   commands: PathCommand[];
@@ -34,16 +45,41 @@ type ParsedArrow = {
   dashed: boolean;
 };
 
-
 type PathCommand =
   | { type: "M"; x: number; y: number }
   | { type: "L"; x: number; y: number }
   | { type: "C"; x1: number; y1: number; x2: number; y2: number; x: number; y: number };
 
-// SVG の <path d="M ... C ... L ..."> からベジェ曲線・直線の制御点列を抽出
+
+
+function getAccumulatedTranslate(el: Element | null, rootSvg: Element): { tx: number; ty: number } {
+  let tx = 0;
+  let ty = 0;
+  let curr: Element | null = el;
+  while (curr && curr !== rootSvg) {
+    // 1. transform="translate(x, y)" の合算
+    const transform = curr.getAttribute("transform");
+    if (transform) {
+      const match = transform.match(/translate\(\s*([-+]?\d*\.?\d+)(?:[\s,]+([-+]?\d*\.?\d+))?\s*\)/i);
+      if (match) {
+        tx += Number(match[1]) || 0;
+        ty += Number(match[2]) || 0;
+      }
+    }
+    // 2. ネストされた <svg x="..." y="..."> のオフセット合算
+    if (curr.tagName.toLowerCase() === "svg") {
+      tx += Number(curr.getAttribute("x") ?? 0);
+      ty += Number(curr.getAttribute("y") ?? 0);
+    }
+    curr = curr.parentElement;
+  }
+  return { tx, ty };
+}
+
+
+
 function parseSvgPathCommands(d: string): PathCommand[] {
   const commands: PathCommand[] = [];
-  // コマンド文字 (M, L, C) とそれに続く数値列をトークン化
   const tokens = d.match(/[MLCmlc][^MLCmlc]*/g);
   if (!tokens) return commands;
 
@@ -63,7 +99,6 @@ function parseSvgPathCommands(d: string): PathCommand[] {
         commands.push({ type: "L", x: nums[i], y: nums[i + 1] });
       }
     } else if ((cmd === "C" || cmd === "c") && nums.length >= 6) {
-      // 3次ベジェ曲線は (x1, y1, x2, y2, x, y) の6数値が1セット（連続記述にも対応）
       for (let i = 0; i + 5 < nums.length; i += 6) {
         commands.push({
           type: "C",
@@ -80,7 +115,6 @@ function parseSvgPathCommands(d: string): PathCommand[] {
   return commands;
 }
 
-// 図形のスライド上サイズ(インチ)とテキスト内容から、枠内に確実に収まるフォントサイズ(pt)を逆算する
 function fitFontSizeToBox(
   text: string,
   boxWInch: number,
@@ -90,14 +124,10 @@ function fitFontSizeToBox(
   const lines = text.split("\n").filter(Boolean);
   if (lines.length === 0) return baseFontSizePt;
 
-  // 1インチ = 72pt。上下のわずかな余裕を考慮して利用可能高さを 86% とする
   const availHeightPt = boxHInch * 72 * 0.86;
   const availWidthPt = boxWInch * 72 * 0.9;
-
-  // 高さ方向の限界フォントサイズ（行間 1.05倍 想定）
   const maxByHeight = availHeightPt / (lines.length * 1.05);
 
-  // 横幅方向の限界フォントサイズ（半角1文字 ≒ フォントサイズの 0.56倍、全角 ≒ 1.0倍）
   let maxLineUnits = 1;
   for (const line of lines) {
     let units = 0;
@@ -124,32 +154,32 @@ function getSvgProp(el: Element | null, propName: string): string | null {
   return null;
 }
 
-// CSSカラー文字列（#rgb, #rrggbb, rgb(...), および "red" / "green" 等の名前付きカラー）を 6桁HEX（#なし）に変換
 function toPptxHex(rawColor: string | null | undefined, fallback = "FFFFFF"): string {
   if (!rawColor || rawColor === "none" || rawColor === "transparent") return fallback;
   const c = rawColor.trim();
 
-  // 1. HEX形式 (#rgb, #rrggbb)
   if (c.startsWith("#")) {
     const hex = c.slice(1);
     if (hex.length === 3) return hex.split("").map((ch) => ch + ch).join("").toUpperCase();
     if (hex.length >= 6) return hex.slice(0, 6).toUpperCase();
   }
 
-  // 2. rgb(...) / rgba(...) 形式
   const rgbMatch = c.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
   if (rgbMatch) {
     const toHex = (n: string) => Number(n).toString(16).padStart(2, "0");
     return `${toHex(rgbMatch[1])}${toHex(rgbMatch[2])}${toHex(rgbMatch[3])}`.toUpperCase();
   }
 
-  // 3. CSS 名前付きカラー ("red", "brown", "blue", "green", "white" 等) をブラウザ標準機能でHEX変換
   const ctx = document.createElement("canvas").getContext("2d");
   if (ctx) {
     ctx.fillStyle = "#000000";
     ctx.fillStyle = c;
-    const normalized = ctx.fillStyle; // ブラウザが "#ff0000" や "#a52a2a" に自動正規化してくれる
-    if (normalized.startsWith("#") && normalized.length >= 7) {
+    const normalized = ctx.fillStyle;
+    if (
+      normalized.startsWith("#") &&
+      normalized.length >= 7 &&
+      (normalized !== "#000000" || c.toLowerCase() === "black" || c === "#000" || c === "#000000")
+    ) {
       return normalized.slice(1, 7).toUpperCase();
     }
   }
@@ -157,46 +187,33 @@ function toPptxHex(rawColor: string | null | undefined, fallback = "FFFFFF"): st
   return fallback;
 }
 
+function resolveSvgPaint(
+  el: Element,
+  propName: "fill" | "stroke",
+  svgEl: Element
+): string | null {
+  let curr: Element | null = el;
+  while (curr && curr !== svgEl.parentElement) {
+    const val = getSvgProp(curr, propName);
+    if (val) return val;
+    curr = curr.parentElement;
+  }
 
-function extractRichLabel(container: Element) {
-  const textEls = Array.from(container.querySelectorAll(":scope > text"));
-  if (textEls.length === 0) return null;
-
-  const lines: string[] = [];
-  for (const t of textEls) {
-    const tspans = Array.from(t.querySelectorAll("tspan"));
-    if (tspans.length > 0) {
-      const spanText = tspans.map((s) => s.textContent ?? "").join("\n").trim();
-      if (spanText) lines.push(spanText);
-    } else {
-      const raw = t.textContent?.trim() ?? "";
-      if (raw) lines.push(raw);
+  const classAttr = el.getAttribute("class") ?? "";
+  const classes = classAttr.split(/\s+/).filter(Boolean);
+  if (classes.length > 0) {
+    const styleText = Array.from(svgEl.querySelectorAll("style"))
+      .map((s) => s.textContent ?? "")
+      .join("\n");
+    for (const cls of classes) {
+      const escaped = cls.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const ruleRegex = new RegExp(`\\.${escaped}\\b[^}]*${propName}\\s*:\\s*([^;}\\s]+)`, "i");
+      const m = styleText.match(ruleRegex);
+      if (m) return m[1].trim();
     }
   }
-  if (lines.length === 0) return null;
 
-  const first = textEls[0];
-  const sizeRaw = getSvgProp(first, "font-size") ?? "14";
-  const weightRaw = getSvgProp(first, "font-weight") ?? "";
-  return {
-    text: lines.join("\n"),
-    fontSize: parseFloat(sizeRaw) || 14,
-    color: toPptxHex(getSvgProp(first, "fill"), "1E293B"),
-    bold: weightRaw === "bold" || Number(weightRaw) >= 600,
-    x: Number(first.getAttribute("x") ?? 0),
-    y: Number(first.getAttribute("y") ?? 0),
-  };
-}
-
-function extractPathEndpoints(d: string) {
-  const nums = d.match(/-?\d+(?:\.\d+)?/g)?.map(Number);
-  if (!nums || nums.length < 4) return null;
-  return {
-    x1: nums[0],
-    y1: nums[1],
-    x2: nums[nums.length - 2],
-    y2: nums[nums.length - 1],
-  };
+  return null;
 }
 
 export async function exportEditableD2ToPptx(
@@ -231,7 +248,11 @@ export async function exportEditableD2ToPptx(
   // 1. すべての図形（rect / ellipse / polygon）を抽出
   const shapeEls = Array.from(svgEl.querySelectorAll("rect, ellipse, circle, polygon"));
   for (const el of shapeEls) {
+    // <defs>, <marker>, <symbol>, <clipPath>, <mask>, <pattern> 内の定義用図形を完全に除外
+    if (el.closest("defs, marker, symbol, clipPath, mask, pattern")) continue;
+
     const parentG = el.parentElement;
+
     const className = (el.getAttribute("class") ?? "") + " " + (parentG?.getAttribute("class") ?? "");
 
     let x = 0, y = 0, w = 0, h = 0;
@@ -273,13 +294,22 @@ export async function exportEditableD2ToPptx(
 
     if (w >= svgW * 0.98 && h >= svgH * 0.98) continue;
 
-    // エッジラベル用の小さな白背景rectは中心座標を記録して箱から除外
-    if (w < 65 || h < 26 || className.includes("label") || el.closest(".connection")) {
+    const isConnectionLabel =
+      Boolean(el.closest(".connection")) ||
+      className.includes("label") ||
+      className.includes("fill-N7") ||
+      (h < 26 && Number(el.getAttribute("rx") ?? 0) <= 2);
+
+
+    // 幅または高さが 30px 未満の小さな図形（タイトル横の装飾アイコンや極小パーツ）は箱から除外する
+    // ※ "job" などの通常ノードは D2 の仕様上、最小でも高さ 36px 以上あるため除外されません
+    if (isConnectionLabel || w < 42 || h < 34) {
       if (w >= 8 && h >= 8) {
         labelBgCenters.push({ cx: x + w / 2, cy: y + h / 2 });
       }
       continue;
     }
+
 
     const isDuplicate = boxes.some(
       (b) => Math.abs(b.x - x) < 2 && Math.abs(b.y - y) < 2 && Math.abs(b.w - w) < 2 && Math.abs(b.h - h) < 2
@@ -292,8 +322,8 @@ export async function exportEditableD2ToPptx(
       w,
       h,
       shapeType,
-      fill: toPptxHex(getSvgProp(el, "fill"), "FFFFFF"),
-      stroke: toPptxHex(getSvgProp(el, "stroke"), "64748B"),
+      fill: toPptxHex(resolveSvgPaint(el, "fill", svgEl), "FFFFFF"),
+      stroke: toPptxHex(resolveSvgPaint(el, "stroke", svgEl), "64748B"),
       strokeWidth: Number(getSvgProp(el, "stroke-width") ?? 1.5),
       text: "",
       fontSize: 8,
@@ -303,7 +333,6 @@ export async function exportEditableD2ToPptx(
     });
   }
 
-  // 他の箱を内包する外枠コンテナを特定
   for (const outer of boxes) {
     outer.isContainer = boxes.some(
       (inner) =>
@@ -328,90 +357,104 @@ export async function exportEditableD2ToPptx(
     const sizeRaw = getSvgProp(t, "font-size") ?? "13";
     const weightRaw = getSvgProp(t, "font-weight") ?? "";
     const inConnection = Boolean(t.closest(".connection"));
+    
+
+
+    const { tx, ty } = getAccumulatedTranslate(t, svgEl);
+    const firstSpan = tspans[0];
+    const rawX = Number(t.getAttribute("x") ?? firstSpan?.getAttribute("x") ?? 0);
+    const rawY = Number(t.getAttribute("y") ?? firstSpan?.getAttribute("y") ?? 0);
+
+    // 親<g>の text-anchor も確認する
+    const rawAnchor =
+      getSvgProp(t, "text-anchor") ??
+      getSvgProp(t.parentElement, "text-anchor") ??
+      "start";
+    const anchor =
+      rawAnchor === "middle" || rawAnchor === "end" ? rawAnchor : "start";
 
     rawTexts.push({
-      x: Number(t.getAttribute("x") ?? 0),
-      y: Number(t.getAttribute("y") ?? 0),
+      x: rawX + tx,
+      y: rawY + ty,
       text: content,
       fontSize: parseFloat(sizeRaw) || 13,
       color: toPptxHex(getSvgProp(t, "fill"), "1E293B"),
       bold: weightRaw === "bold" || Number(weightRaw) >= 600,
       inConnection,
+      anchor,
     });
+
+
+
   }
+
 
   // 3. 座標判定：末端ノード（!isContainer）の内部テキストだけを箱に統合する
   const floatingLabels: ParsedLabel[] = [];
   rawTexts.sort((a, b) => (Math.abs(a.y - b.y) < 4 ? a.x - b.x : a.y - b.y));
 
-  // コンテナ以外の「末端ノード箱」だけをターゲットにする
   const leafBoxes = boxes.filter((b) => !b.isContainer);
 
   for (const rt of rawTexts) {
-    // 近くにエッジラベル用白背景rectがあるかチェック
-    const isNearLabelBg = labelBgCenters.some(
-      (bg) => Math.hypot(bg.cx - rt.x, bg.cy - rt.y) < 28
-    );
-
-    if (rt.inConnection || isNearLabelBg) {
-      floatingLabels.push({
-        x: rt.x,
-        y: rt.y,
-        text: rt.text.replace(/\n+/g, " "),
-        fontSize: Math.max(7, Math.round(rt.fontSize * 0.65)),
-        color: rt.color,
-        bold: rt.bold,
-        hasWhiteBg: true,
-      });
-      continue;
-    }
-
-    // 末端ノード（leafBoxes）の内側にあるテキストだけを箱の内部テキストとして統合
-    /*
-    const targetBox = leafBoxes.find(
-      (b) => rt.x >= b.x - 2 && rt.x <= b.x + b.w + 2 && rt.y >= b.y - 2 && rt.y <= b.y + b.h + 2
-    );
-*/
     const targetBox = [...leafBoxes]
       .reverse()
       .find(
         (b) => rt.x >= b.x - 2 && rt.x <= b.x + b.w + 2 && rt.y >= b.y - 2 && rt.y <= b.y + b.h + 2
       );
 
+    const isNearLabelBg =
+      !targetBox &&
+      labelBgCenters.some((bg) => Math.hypot(bg.cx - rt.x, bg.cy - rt.y) < 12);
+
+    if (rt.inConnection || isNearLabelBg) {
+      floatingLabels.push({
+        x: rt.x,
+        y: rt.y,
+        //text: rt.text.replace(/\n+/g, " "),
+        text: rt.text,
+        fontSize: rt.fontSize,
+        color: rt.color,
+        bold: rt.bold,
+        hasWhiteBg: true,
+	anchor: rt.anchor, // 追加
+      });
+      continue;
+    }
+
     if (targetBox) {
       if (!targetBox.text) {
         targetBox.text = rt.text;
-        //targetBox.fontSize = Math.max(6.5, Math.round(rt.fontSize * 0.52 * 10) / 10);
-	/* FONT */
         targetBox.fontSize = Math.max(5, Math.round(rt.fontSize * 0.42 * 10) / 10);
         targetBox.textColor = rt.color;
         targetBox.bold = rt.bold;
       } else if (targetBox.text.endsWith(":")) {
-        // "tco:" と "700,000" を同じ行に結合して行数を節約
         targetBox.text += ` ${rt.text}`;
       } else {
         targetBox.text += `\n${rt.text}`;
       }
     } else {
-      // コンテナ見出し（bank / Finance / Equities 等）は枠の上に独立ラベルとして残す
       floatingLabels.push({
         x: rt.x,
         y: rt.y,
-        text: rt.text.replace(/\n+/g, " "),
-        //fontSize: Math.max(8, Math.round(rt.fontSize * 0.68)),
-	/* FONT */
-        fontSize: Math.max(7, Math.round(rt.fontSize * 0.55)),
+        //text: rt.text.replace(/\n+/g, " "),
+        text: rt.text,
+        fontSize: rt.fontSize,
         color: rt.color,
         bold: rt.bold,
         hasWhiteBg: false,
+	anchor: rt.anchor, // 追加
       });
     }
   }
 
   // 4. 矢印パス（fill="none"）の抽出
-    // 4. 矢印パス（fill="none"）の抽出（ベジェ曲線コマンドを保持）
+
+  // 4. 矢印パス（fill="none"）の抽出
   const allPaths = Array.from(svgEl.querySelectorAll("path"));
   for (const pathEl of allPaths) {
+    // 1. <defs>, <marker>, <symbol>, <clipPath> 内の定義用パスは除外
+    if (pathEl.closest("defs, marker, symbol, clipPath")) continue;
+
     const fill = getSvgProp(pathEl, "fill");
     const stroke =
       getSvgProp(pathEl, "stroke") ??
@@ -423,6 +466,12 @@ export async function exportEditableD2ToPptx(
     const d = pathEl.getAttribute("d") ?? "";
     const commands = parseSvgPathCommands(d);
     if (commands.length < 2) continue;
+
+    // 2. パスの座標範囲を計算し、極小のアイコン用パス（幅・高さともに 25px 未満）を除外
+    const pts = commands.map((c) => ({ x: c.x, y: c.y }));
+    const spanX = Math.max(...pts.map((p) => p.x)) - Math.min(...pts.map((p) => p.x));
+    const spanY = Math.max(...pts.map((p) => p.y)) - Math.min(...pts.map((p) => p.y));
+    if (spanX < 25 && spanY < 25) continue;
 
     const dash =
       getSvgProp(pathEl, "stroke-dasharray") ??
@@ -440,12 +489,11 @@ export async function exportEditableD2ToPptx(
     });
   }
 
-
   // 5. PowerPoint スライド生成
   const pptx = new PptxGenJS();
   pptx.layout = "LAYOUT_WIDE";
   const slide = pptx.addSlide();
-
+/*
   slide.addText(title, {
     x: 0.4,
     y: 0.2,
@@ -455,7 +503,7 @@ export async function exportEditableD2ToPptx(
     bold: true,
     color: "475569",
   });
-
+*/
   const areaX = 0.5;
   const areaY = 0.75;
   const areaW = 12.3;
@@ -469,7 +517,6 @@ export async function exportEditableD2ToPptx(
   const toSlideY = (val: number) => offsetY + (val - svgY) * scale;
 
   boxes.sort((a, b) => b.w * b.h - a.w * a.h);
-
 
   for (const b of boxes) {
     const shapeMap: Record<ParsedBox["shapeType"], PptxGenJS.ShapeType> = {
@@ -493,7 +540,7 @@ export async function exportEditableD2ToPptx(
       fill: { color: b.fill },
       line: { color: b.stroke, width: Math.max(1, b.strokeWidth) },
       fontSize: adjustedFontSize,
-      lineSpacingMultiple: 0.95, // PowerPoint標準の広い行間をタイトに引き締める
+      lineSpacingMultiple: 0.95,
       bold: b.bold,
       color: b.textColor,
       align: "center",
@@ -502,10 +549,7 @@ export async function exportEditableD2ToPptx(
     });
   }
 
-
-  // 矢印線（ベジェ曲線 custGeom）を描画
   for (const a of arrows) {
-    // 曲線上の全座標（始点・制御点・終点）をスライド座標に変換
     const allPts: { x: number; y: number }[] = [];
     for (const cmd of a.commands) {
       if (cmd.type === "M" || cmd.type === "L") {
@@ -526,7 +570,6 @@ export async function exportEditableD2ToPptx(
     const boxW = Math.max(0.02, maxX - minX);
     const boxH = Math.max(0.02, maxY - minY);
 
-    // custGeom 用の相対座標ポイント配列を構築
     const custPoints: PptxGenJS.ShapeProps["points"] = [];
     for (const cmd of a.commands) {
       if (cmd.type === "M") {
@@ -570,53 +613,24 @@ export async function exportEditableD2ToPptx(
     });
   }
 
-  /*
-  // 見出しタイトルと横書きエッジラベルを最前面に配置
+
+  // すべての図形（boxes）の最も高い位置（最小Y座標）を取得
+  const minBoxY = boxes.length > 0 ? Math.min(...boxes.map((b) => b.y)) : svgY + 100;
+
+  // 図全体のタイトル候補（箱の最上端より上にあるラベル）のうち、最も高い位置にある「1つだけ」を特定する
+  const topCandidates = floatingLabels.filter((l) => !l.hasWhiteBg && l.y < minBoxY - 15);
+  const diagramTitleLabel =
+    topCandidates.length > 0
+      ? topCandidates.reduce((min, cur) => (cur.y < min.y ? cur : min))
+      : null;
+
+
   for (const lbl of floatingLabels) {
+    const scaledPt = lbl.fontSize * scale * 72;
     const finalFontSize = lbl.hasWhiteBg
-      ? Math.max(5.5, Math.round(lbl.fontSize * 0.85))
-      : lbl.fontSize;
+      ? Math.max(5.5, Math.min(11, Math.round(scaledPt * 0.95 * 10) / 10))
+      : Math.max(6.5, Math.min(14, Math.round(scaledPt * 0.9 * 10) / 10));
 
-    // 文字列の視覚的な文字幅ユニットを計算（半角: 0.56, 全角: 1.0）
-    let textUnits = 0;
-    for (const ch of lbl.text) {
-      textUnits += ch.charCodeAt(0) > 0xff ? 1.0 : 0.56;
-    }
-
-    // フォントサイズ(pt)からインチ単位の実幅を算出し、左右にわずかな余白(+0.06インチ)を足す
-    const exactTextWInch = (textUnits * finalFontSize) / 72;
-    const estW = lbl.hasWhiteBg
-      ? Math.max(0.28, exactTextWInch + 0.06)
-      : Math.max(0.8, exactTextWInch + 0.16);
-
-    // 高さもフォントサイズ(pt)に合わせてタイトに設定
-    const estH = lbl.hasWhiteBg
-      ? Math.max(0.13, (finalFontSize * 1.35) / 72)
-      : Math.max(0.2, (finalFontSize * 1.45) / 72);
-
-    slide.addText(lbl.text, {
-      x: toSlideX(lbl.x) - estW / 2,
-      y: toSlideY(lbl.y) - estH / 2 - (lbl.hasWhiteBg ? 0 : 0.08),
-      w: estW,
-      h: estH,
-      fontSize: finalFontSize,
-      bold: lbl.bold,
-      color: lbl.color,
-      fill: lbl.hasWhiteBg ? { color: "FFFFFF" } : undefined,
-      align: "center",
-      valign: "middle",
-      margin: 0,
-    });
-  }
-*/
-
-  // 見出しタイトルと横書きエッジラベルを最前面に配置
-  for (const lbl of floatingLabels) {
-    const finalFontSize = lbl.hasWhiteBg
-      ? Math.max(5.5, Math.round(lbl.fontSize * 0.85))
-      : lbl.fontSize;
-
-    // 文字列の視覚的な文字幅ユニットを計算（半角: 0.56, 全角: 1.0）
     let textUnits = 0;
     for (const ch of lbl.text) {
       textUnits += ch.charCodeAt(0) > 0xff ? 1.0 : 0.56;
@@ -625,30 +639,48 @@ export async function exportEditableD2ToPptx(
     const exactTextWInch = (textUnits * finalFontSize) / 72;
     const estW = lbl.hasWhiteBg
       ? Math.max(0.28, exactTextWInch + 0.06)
-      : Math.max(0.8, exactTextWInch + 0.16);
+      : Math.max(0.6, exactTextWInch + 0.12);
 
     const estH = lbl.hasWhiteBg
       ? Math.max(0.13, (finalFontSize * 1.35) / 72)
-      : Math.max(0.2, (finalFontSize * 1.45) / 72);
+      : Math.max(0.16, (finalFontSize * 1.35) / 72);
+
+    // 図形の最上端よりさらに上にあるラベルは「図全体のタイトル」とみなしてスライド中央に配置
+    //const isDiagramTitle = !lbl.hasWhiteBg && lbl.y < minBoxY - 15;
+    const isDiagramTitle = lbl === diagramTitleLabel;
+
+    let boxX = toSlideX(lbl.x);
+    let textAlign: "left" | "center" | "right" = "left";
+
+    if (isDiagramTitle) {
+      // スライドの図表エリア（areaX 〜 areaX + areaW）のど真ん中に配置
+      boxX = areaX + (areaW - estW) / 2;
+      textAlign = "center";
+    } else if (lbl.anchor === "middle") {
+      boxX = toSlideX(lbl.x) - estW / 2;
+      textAlign = "center";
+    } else if (lbl.anchor === "end") {
+      boxX = toSlideX(lbl.x) - estW;
+      textAlign = "right";
+    }
 
     slide.addText(lbl.text, {
-      x: toSlideX(lbl.x) - estW / 2,
-      y: toSlideY(lbl.y) - estH / 2 - (lbl.hasWhiteBg ? 0 : 0.08),
+      x: boxX,
+      y: isDiagramTitle ? 0.25 : toSlideY(lbl.y) - estH / 2 - (lbl.hasWhiteBg ? 0 : 0.04),
       w: estW,
       h: estH,
-      fontSize: finalFontSize,
-      bold: lbl.bold,
+      fontSize: isDiagramTitle ? Math.max(12, finalFontSize) : finalFontSize,
+      bold: isDiagramTitle ? true : lbl.bold,
       color: lbl.color,
       fill: lbl.hasWhiteBg ? { color: "FFFFFF" } : undefined,
-      align: "center",
+      align: textAlign,
       valign: "middle",
       margin: 0,
-      fit: "resize", // 「テキストに合わせて図形のサイズを調整する」を有効化
-      wrap: false,   // 「図形内でテキストを折り返す」を OFF に設定
+      fit: "resize",
+      wrap: false,
     });
   }
 
 
   await pptx.writeFile({ fileName });
 }
-
