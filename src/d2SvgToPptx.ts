@@ -367,9 +367,16 @@ export async function exportEditableD2ToPptx(
     }
 
     // 末端ノード（leafBoxes）の内側にあるテキストだけを箱の内部テキストとして統合
+    /*
     const targetBox = leafBoxes.find(
       (b) => rt.x >= b.x - 2 && rt.x <= b.x + b.w + 2 && rt.y >= b.y - 2 && rt.y <= b.y + b.h + 2
     );
+*/
+    const targetBox = [...leafBoxes]
+      .reverse()
+      .find(
+        (b) => rt.x >= b.x - 2 && rt.x <= b.x + b.w + 2 && rt.y >= b.y - 2 && rt.y <= b.y + b.h + 2
+      );
 
     if (targetBox) {
       if (!targetBox.text) {
