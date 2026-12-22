@@ -26,16 +26,59 @@ type ParsedLabel = {
   hasWhiteBg: boolean;
 };
 
+
 type ParsedArrow = {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
+  commands: PathCommand[];
   stroke: string;
   strokeWidth: number;
   dashed: boolean;
 };
 
+
+type PathCommand =
+  | { type: "M"; x: number; y: number }
+  | { type: "L"; x: number; y: number }
+  | { type: "C"; x1: number; y1: number; x2: number; y2: number; x: number; y: number };
+
+// SVG の <path d="M ... C ... L ..."> からベジェ曲線・直線の制御点列を抽出
+function parseSvgPathCommands(d: string): PathCommand[] {
+  const commands: PathCommand[] = [];
+  // コマンド文字 (M, L, C) とそれに続く数値列をトークン化
+  const tokens = d.match(/[MLCmlc][^MLCmlc]*/g);
+  if (!tokens) return commands;
+
+  for (const token of tokens) {
+    const cmd = token[0];
+    const nums = token
+      .slice(1)
+      .trim()
+      .match(/-?\d+(?:\.\d+)?/g)
+      ?.map(Number);
+    if (!nums) continue;
+
+    if ((cmd === "M" || cmd === "m") && nums.length >= 2) {
+      commands.push({ type: "M", x: nums[0], y: nums[1] });
+    } else if ((cmd === "L" || cmd === "l") && nums.length >= 2) {
+      for (let i = 0; i + 1 < nums.length; i += 2) {
+        commands.push({ type: "L", x: nums[i], y: nums[i + 1] });
+      }
+    } else if ((cmd === "C" || cmd === "c") && nums.length >= 6) {
+      // 3次ベジェ曲線は (x1, y1, x2, y2, x, y) の6数値が1セット（連続記述にも対応）
+      for (let i = 0; i + 5 < nums.length; i += 6) {
+        commands.push({
+          type: "C",
+          x1: nums[i],
+          y1: nums[i + 1],
+          x2: nums[i + 2],
+          y2: nums[i + 3],
+          x: nums[i + 4],
+          y: nums[i + 5],
+        });
+      }
+    }
+  }
+  return commands;
+}
 
 // 図形のスライド上サイズ(インチ)とテキスト内容から、枠内に確実に収まるフォントサイズ(pt)を逆算する
 function fitFontSizeToBox(
@@ -81,21 +124,39 @@ function getSvgProp(el: Element | null, propName: string): string | null {
   return null;
 }
 
+// CSSカラー文字列（#rgb, #rrggbb, rgb(...), および "red" / "green" 等の名前付きカラー）を 6桁HEX（#なし）に変換
 function toPptxHex(rawColor: string | null | undefined, fallback = "FFFFFF"): string {
   if (!rawColor || rawColor === "none" || rawColor === "transparent") return fallback;
   const c = rawColor.trim();
+
+  // 1. HEX形式 (#rgb, #rrggbb)
   if (c.startsWith("#")) {
     const hex = c.slice(1);
     if (hex.length === 3) return hex.split("").map((ch) => ch + ch).join("").toUpperCase();
     if (hex.length >= 6) return hex.slice(0, 6).toUpperCase();
   }
+
+  // 2. rgb(...) / rgba(...) 形式
   const rgbMatch = c.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
   if (rgbMatch) {
     const toHex = (n: string) => Number(n).toString(16).padStart(2, "0");
     return `${toHex(rgbMatch[1])}${toHex(rgbMatch[2])}${toHex(rgbMatch[3])}`.toUpperCase();
   }
+
+  // 3. CSS 名前付きカラー ("red", "brown", "blue", "green", "white" 等) をブラウザ標準機能でHEX変換
+  const ctx = document.createElement("canvas").getContext("2d");
+  if (ctx) {
+    ctx.fillStyle = "#000000";
+    ctx.fillStyle = c;
+    const normalized = ctx.fillStyle; // ブラウザが "#ff0000" や "#a52a2a" に自動正規化してくれる
+    if (normalized.startsWith("#") && normalized.length >= 7) {
+      return normalized.slice(1, 7).toUpperCase();
+    }
+  }
+
   return fallback;
 }
+
 
 function extractRichLabel(container: Element) {
   const textEls = Array.from(container.querySelectorAll(":scope > text"));
@@ -341,23 +402,37 @@ export async function exportEditableD2ToPptx(
   }
 
   // 4. 矢印パス（fill="none"）の抽出
+    // 4. 矢印パス（fill="none"）の抽出（ベジェ曲線コマンドを保持）
   const allPaths = Array.from(svgEl.querySelectorAll("path"));
   for (const pathEl of allPaths) {
     const fill = getSvgProp(pathEl, "fill");
-    const stroke = getSvgProp(pathEl, "stroke");
+    const stroke =
+      getSvgProp(pathEl, "stroke") ??
+      getSvgProp(pathEl.parentElement, "stroke") ??
+      getSvgProp(pathEl.parentElement?.parentElement ?? null, "stroke");
+
     if ((fill && fill !== "none" && fill !== "transparent") || !stroke || stroke === "none") continue;
 
     const d = pathEl.getAttribute("d") ?? "";
-    const pts = extractPathEndpoints(d);
-    if (!pts || Math.hypot(pts.x2 - pts.x1, pts.y2 - pts.y1) < 12) continue;
+    const commands = parseSvgPathCommands(d);
+    if (commands.length < 2) continue;
+
+    const dash =
+      getSvgProp(pathEl, "stroke-dasharray") ??
+      getSvgProp(pathEl.parentElement, "stroke-dasharray");
+    const width =
+      getSvgProp(pathEl, "stroke-width") ??
+      getSvgProp(pathEl.parentElement, "stroke-width") ??
+      "1.5";
 
     arrows.push({
-      ...pts,
+      commands,
       stroke: toPptxHex(stroke, "64748B"),
-      strokeWidth: Number(getSvgProp(pathEl, "stroke-width") ?? 1.5),
-      dashed: Boolean(getSvgProp(pathEl, "stroke-dasharray")),
+      strokeWidth: Number(width) || 1.5,
+      dashed: Boolean(dash),
     });
   }
+
 
   // 5. PowerPoint スライド生成
   const pptx = new PptxGenJS();
@@ -420,19 +495,65 @@ export async function exportEditableD2ToPptx(
     });
   }
 
-  for (const a of arrows) {
-    const x1 = toSlideX(a.x1);
-    const y1 = toSlideY(a.y1);
-    const x2 = toSlideX(a.x2);
-    const y2 = toSlideY(a.y2);
 
-    slide.addShape(pptx.ShapeType.line, {
-      x: Math.min(x1, x2),
-      y: Math.min(y1, y2),
-      w: Math.max(0.01, Math.abs(x2 - x1)),
-      h: Math.max(0.01, Math.abs(y2 - y1)),
-      flipH: x2 < x1,
-      flipV: y2 < y1,
+  // 矢印線（ベジェ曲線 custGeom）を描画
+  for (const a of arrows) {
+    // 曲線上の全座標（始点・制御点・終点）をスライド座標に変換
+    const allPts: { x: number; y: number }[] = [];
+    for (const cmd of a.commands) {
+      if (cmd.type === "M" || cmd.type === "L") {
+        allPts.push({ x: toSlideX(cmd.x), y: toSlideY(cmd.y) });
+      } else if (cmd.type === "C") {
+        allPts.push({ x: toSlideX(cmd.x1), y: toSlideY(cmd.y1) });
+        allPts.push({ x: toSlideX(cmd.x2), y: toSlideY(cmd.y2) });
+        allPts.push({ x: toSlideX(cmd.x), y: toSlideY(cmd.y) });
+      }
+    }
+    if (allPts.length < 2) continue;
+
+    const minX = Math.min(...allPts.map((p) => p.x));
+    const minY = Math.min(...allPts.map((p) => p.y));
+    const maxX = Math.max(...allPts.map((p) => p.x));
+    const maxY = Math.max(...allPts.map((p) => p.y));
+
+    const boxW = Math.max(0.02, maxX - minX);
+    const boxH = Math.max(0.02, maxY - minY);
+
+    // custGeom 用の相対座標ポイント配列を構築
+    const custPoints: PptxGenJS.ShapeProps["points"] = [];
+    for (const cmd of a.commands) {
+      if (cmd.type === "M") {
+        custPoints.push({
+          x: toSlideX(cmd.x) - minX,
+          y: toSlideY(cmd.y) - minY,
+          moveTo: true,
+        });
+      } else if (cmd.type === "L") {
+        custPoints.push({
+          x: toSlideX(cmd.x) - minX,
+          y: toSlideY(cmd.y) - minY,
+        });
+      } else if (cmd.type === "C") {
+        custPoints.push({
+          x: toSlideX(cmd.x) - minX,
+          y: toSlideY(cmd.y) - minY,
+          curve: {
+            type: "cubic",
+            x1: toSlideX(cmd.x1) - minX,
+            y1: toSlideY(cmd.y1) - minY,
+            x2: toSlideX(cmd.x2) - minX,
+            y2: toSlideY(cmd.y2) - minY,
+          },
+        });
+      }
+    }
+
+    slide.addShape(pptx.ShapeType.custGeom, {
+      x: minX,
+      y: minY,
+      w: boxW,
+      h: boxH,
+      points: custPoints,
       line: {
         color: a.stroke,
         width: Math.max(1, a.strokeWidth),
@@ -442,6 +563,7 @@ export async function exportEditableD2ToPptx(
     });
   }
 
+  /*
   // 見出しタイトルと横書きエッジラベルを最前面に配置
   for (const lbl of floatingLabels) {
     const finalFontSize = lbl.hasWhiteBg
@@ -477,6 +599,45 @@ export async function exportEditableD2ToPptx(
       align: "center",
       valign: "middle",
       margin: 0,
+    });
+  }
+*/
+
+  // 見出しタイトルと横書きエッジラベルを最前面に配置
+  for (const lbl of floatingLabels) {
+    const finalFontSize = lbl.hasWhiteBg
+      ? Math.max(5.5, Math.round(lbl.fontSize * 0.85))
+      : lbl.fontSize;
+
+    // 文字列の視覚的な文字幅ユニットを計算（半角: 0.56, 全角: 1.0）
+    let textUnits = 0;
+    for (const ch of lbl.text) {
+      textUnits += ch.charCodeAt(0) > 0xff ? 1.0 : 0.56;
+    }
+
+    const exactTextWInch = (textUnits * finalFontSize) / 72;
+    const estW = lbl.hasWhiteBg
+      ? Math.max(0.28, exactTextWInch + 0.06)
+      : Math.max(0.8, exactTextWInch + 0.16);
+
+    const estH = lbl.hasWhiteBg
+      ? Math.max(0.13, (finalFontSize * 1.35) / 72)
+      : Math.max(0.2, (finalFontSize * 1.45) / 72);
+
+    slide.addText(lbl.text, {
+      x: toSlideX(lbl.x) - estW / 2,
+      y: toSlideY(lbl.y) - estH / 2 - (lbl.hasWhiteBg ? 0 : 0.08),
+      w: estW,
+      h: estH,
+      fontSize: finalFontSize,
+      bold: lbl.bold,
+      color: lbl.color,
+      fill: lbl.hasWhiteBg ? { color: "FFFFFF" } : undefined,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      fit: "resize", // 「テキストに合わせて図形のサイズを調整する」を有効化
+      wrap: false,   // 「図形内でテキストを折り返す」を OFF に設定
     });
   }
 
